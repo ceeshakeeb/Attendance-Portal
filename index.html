@@ -822,27 +822,65 @@ function badge(s,t){
   var k=s||'';
   return '<span class="badge '+(cls[k]||'bg-gray')+'">'+(t||lbl[k]||k)+'</span>';
 }
-function calcSal(uid,month,year){
-  var att=getA().filter(function(a){return a.userId===uid&&a.status==='approved';});
-  var hols=getH();
-  var paid=0;
-  att.forEach(function(a){
-    var d=new Date(a.date+'T00:00:00');
-    if(d.getFullYear()!==year||d.getMonth()+1!==month)return;
-    if(a.type==='present'||a.type==='sunday_work'||a.type==='holiday_work')paid+=1;
-    else if(a.type==='half_day')paid+=0.5;
-    else if(a.type==='leave')paid+=1;
-  });
-  hols.forEach(function(h){
-    var d=new Date(h.date+'T00:00:00');
-    if(d.getFullYear()===year&&d.getMonth()+1===month)paid+=1;
-  });
-  var user=getU().filter(function(u){return u.id===uid;})[0];
-  var mo=user?Number(user.monthlySalary):0;
-  var wd=26;
-  var gross=Math.min(mo,mo/wd*paid);
-  return{paid:Math.min(paid,wd),wd:wd,gross:gross,ded:Math.max(0,mo-gross),net:gross,mo:mo};
+// ---- Salary is calculated for the normal calendar month (1st to last day) and paid on the 7th of the NEXT month. ----
+function fmtN(v){return String(Math.round(Number(v||0)*100)/100);}
+function payPeriod(month,year){
+  var last=new Date(year,month,0).getDate();
+  var nm=month===12?1:month+1,ny=month===12?year+1:year;
+  return{start:year+'-'+pad(month)+'-01',end:year+'-'+pad(month)+'-'+pad(last),payDate:ny+'-'+pad(nm)+'-07'};
 }
+function payCycleFor(ds){return{month:Number(ds.slice(5,7)),year:Number(ds.slice(0,4))};}
+function payCycleLabel(month,year){return mn(month)+' '+year;}
+// Only LOP (Personal) leave and unmarked/absent days reduce pay. Sick, Casual and Comp Off leave are paid leave.
+function payrollCalc(uid,month,year){
+  var per=payPeriod(month,year),today=td();
+  var user=getU().filter(function(u){return String(u.id)===String(uid);})[0]||{};
+  var mo=Number(user.monthlySalary)||0;
+  var doj=user.dateOfJoining||'';
+  var hMap={};getH().forEach(function(h){hMap[h.date]=h.name;});
+  var aMap={};getA().forEach(function(a){if(String(a.userId)===String(uid))aMap[a.date]=a;});
+  var leaves=getL().filter(function(l){return String(l.userId)===String(uid)&&l.status!=='rejected';});
+  var b={present:0,half:0,paidLeave:0,sick:0,comp:0,casual:0,lopLeave:0,notSub:0,absentRec:0,rest:0,restWork:0,pendingAtt:0,pendingLeave:0,upcoming:0,lop:0};
+  var std=0;
+  var d=new Date(per.start+'T00:00:00'),end=new Date(per.end+'T00:00:00');
+  while(d<=end){
+    var ds=d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+    if(d.getDay()!==0)std++;   // working days = all days of the month except Sundays
+    (function(ds,dow){
+      if(doj&&ds<doj)return;                       // before joining: not evaluated
+      if(ds>=today){b.upcoming++;return;}          // today and future days are not evaluated yet
+      var rec=aMap[ds];
+      if(dow===0||hMap[ds]){                       // Sunday / holiday = paid rest day
+        b.rest++;
+        if(rec&&rec.status!=='rejected'&&(rec.type==='sunday_work'||rec.type==='holiday_work'))b.restWork++;
+        return;
+      }
+      var cov=leaves.filter(function(l){return l.startDate<=ds&&ds<=l.endDate;});
+      var lv=cov.filter(function(l){return l.status==='approved';})[0]||cov[0];
+      if(lv){
+        if(lv.status==='pending')b.pendingLeave++;
+        if(lv.type==='personal'){b.lopLeave++;b.lop+=1;}
+        else{b.paidLeave++;if(lv.type==='sick')b.sick++;else if(lv.type==='comp_off')b.comp++;else b.casual++;}
+        return;
+      }
+      if(rec&&rec.status!=='rejected'){
+        if(rec.status==='pending')b.pendingAtt++;
+        if(rec.type==='half_day'){b.half++;b.lop+=0.5;}
+        else if(rec.type==='absent'){b.absentRec++;b.lop+=1;}
+        else if(rec.type==='leave'){b.paidLeave++;}
+        else b.present++;
+        return;
+      }
+      b.notSub++;b.lop+=1;                         // working day with no attendance and no leave
+    })(ds,d.getDay());
+    d.setDate(d.getDate()+1);
+  }
+  var perDay=std?mo/std:0;
+  var ded=Math.min(mo,Math.round(perDay*b.lop*100)/100);
+  var earned=Math.round((mo-ded)*100)/100;
+  return{paid:Math.max(0,std-b.lop),wd:std,gross:earned,ded:ded,net:earned,mo:mo,perDay:perDay,b:b,period:per,complete:today>per.end,started:today>=per.start};
+}
+function calcSal(uid,month,year){return payrollCalc(uid,month,year);}
 function ovDays(l,y){
   // number of days of leave l that fall inside calendar year y
   var a=l.startDate>(y+'-01-01')?l.startDate:(y+'-01-01');
@@ -1887,8 +1925,8 @@ function delStaff(id){if(!confirm('Delete this employee?'))return;setU(getU().fi
 
 // ============ ADMIN SALARY ============
 function pgAdminSalary(){
-  var now=new Date();var mo=now.getMonth()+1;var yr=now.getFullYear();
-  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Payroll</h1><p style="color:#64748b;font-size:13px">Approve and pay monthly salary.</p></div>'
+  var cyc=payCycleFor(td());var mo=cyc.month;var yr=cyc.year;
+  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Payroll</h1><p style="color:#64748b;font-size:13px">Salary is calculated for the calendar month and paid on the 7th of the next month. Per-day salary = monthly salary &divide; (days in month &minus; Sundays).</p></div>'
     +'<div id="salSummary" style="margin-bottom:16px">'+renderSalSummary(mo,yr)+'</div>'
     +'<div class="card"><div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap">'
     +'<select class="input" id="salMo" style="width:140px" onchange="refreshSal()">'
@@ -1896,7 +1934,7 @@ function pgAdminSalary(){
     +[0,1,2,3,4,5,6,7,8,9,10,11].map(function(i){return '<option value="'+(i+1)+'"'+(i+1===mo?' selected':'')+'>'+mn(i+1)+'</option>';}).join('')
     +'</select>'
     +'<select class="input" id="salYr" style="width:90px" onchange="refreshSal()">'
-    +[2023,2024,2025,2026].map(function(y){return '<option value="'+y+'"'+(y===yr?' selected':'')+'>'+y+'</option>';}).join('')
+    +[2023,2024,2025,2026,2027].map(function(y){return '<option value="'+y+'"'+(y===yr?' selected':'')+'>'+y+'</option>';}).join('')
     +'</select></div>'
     +'<div id="salTbl">'+renderSalTbl(mo,yr)+'</div></div></div>';
 }
@@ -1961,14 +1999,16 @@ function renderSalTbl(month,year){
       }).join('')
       +'</tbody></table></div>';
   }
-  return '<div style="overflow-x:auto"><table><thead><tr><th>Employee</th><th>Monthly</th><th>Paid Days</th><th>Gross</th><th>Deductions</th><th>Bonus</th><th>Net Pay</th><th>Status</th><th>Action</th></tr></thead><tbody>'
+  var perN=payPeriod(month,year);
+  return '<div style="font-size:12px;color:#64748b;margin-bottom:10px">Pay period: <b>'+fd(perN.start)+' &ndash; '+fd(perN.end)+'</b> &middot; Pay day: <b>'+fd(perN.payDate)+'</b> &middot; Only LOP leave and absent / not-submitted days are deducted (Sick, Casual and Comp Off are paid leave).</div>'
+    +'<div style="overflow-x:auto"><table><thead><tr><th>Employee</th><th>Monthly</th><th>Paid Days</th><th>Gross</th><th>Deductions</th><th>Bonus</th><th>Net Pay</th><th>Status</th><th>Action</th></tr></thead><tbody>'
     +users.map(function(u){
       var c=calcSal(u.id,month,year);
       var sr=getS().filter(function(s){return s.userId===u.id&&s.month===month&&s.year===year;})[0];
       var bonus=sr?Number(sr.bonus||0):0;
       var netAmt=sr?Number(sr.net)+bonus:c.net;
       return '<tr><td><div style="font-weight:500;font-size:13px">'+u.name+'</div><div style="font-size:11px;color:#64748b">'+(u.designation||'')+'</div></td>'
-        +'<td>'+ru(c.mo)+'</td><td>'+c.paid.toFixed(1)+'/'+c.wd+'</td>'
+        +'<td>'+ru(c.mo)+'</td><td>'+c.paid.toFixed(1)+'/'+c.wd+'<div style="font-size:10px;color:#94a3b8;white-space:nowrap">LOP '+fmtN(c.b.lop)+' &middot; Leave '+c.b.paidLeave+(c.b.pendingAtt+c.b.pendingLeave?' &middot; '+(c.b.pendingAtt+c.b.pendingLeave)+' pending':'')+'</div></td>'
         +'<td>'+ru(c.gross)+'</td><td style="color:#ef4444">'+ru(c.ded)+'</td>'
         +'<td style="color:'+(bonus>0?'#16a34a':'#94a3b8')+'">'+(bonus>0?'+'+ru(bonus):'&mdash;')+'</td>'
         +'<td style="font-weight:600;color:#0f766e">'+ru(netAmt)+'</td>'
@@ -2079,8 +2119,8 @@ function delHol(id){if(!confirm('Delete?'))return;setH(getH().filter(function(h)
 function pgAdminReports(){
   payslipOverrideCache={};
   var users=getU().filter(function(u){return u.role==='employee';});
-  var att=getA();var now=new Date();var m=now.getMonth()+1;var y=now.getFullYear();
-  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Reports</h1><p style="color:#64748b;font-size:13px">Monthly attendance & payroll summary — '+mn(m)+' '+y+'.</p></div>'
+  var att=getA();var cyc=payCycleFor(td());var m=cyc.month;var y=cyc.year;
+  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Reports</h1><p style="color:#64748b;font-size:13px">Attendance & payroll summary — '+payCycleLabel(m,y)+'.</p></div>'
     +'<div class="card" style="margin-bottom:16px">'
     +'<h3 style="font-weight:600;margin-bottom:4px;font-size:14px">Download Salary Slip</h3>'
     +'<p style="font-size:12px;color:#64748b;margin-bottom:12px">Generate an official payslip for any employee and month.</p>'
@@ -2092,7 +2132,7 @@ function pgAdminReports(){
     +[0,1,2,3,4,5,6,7,8,9,10,11].map(function(i){return '<option value="'+(i+1)+'"'+(i+1===m?' selected':'')+'>'+mn(i+1)+'</option>';}).join('')
     +'</select>'
     +'<select class="input" id="rpYr" style="width:90px">'
-    +[2023,2024,2025,2026].map(function(yy){return '<option value="'+yy+'"'+(yy===y?' selected':'')+'>'+yy+'</option>';}).join('')
+    +[2023,2024,2025,2026,2027].map(function(yy){return '<option value="'+yy+'"'+(yy===y?' selected':'')+'>'+yy+'</option>';}).join('')
     +'</select>'
     +'<button class="btn btn-p" onclick="viewReportPayslip()">Preview &amp; Download</button>'
     +'</div>'
@@ -2101,12 +2141,11 @@ function pgAdminReports(){
     +'<div class="card"><div style="overflow-x:auto"><table>'
     +'<thead><tr><th>Employee</th><th>Present</th><th>Absent</th><th>Half Day</th><th>Leaves</th><th>Net Salary</th></tr></thead><tbody>'
     +users.map(function(u){
-      var ua=att.filter(function(a){return a.userId===u.id&&a.status==='approved'&&new Date(a.date+'T00:00:00').getMonth()+1===m&&new Date(a.date+'T00:00:00').getFullYear()===y;});
-      var present=ua.filter(function(a){return a.type==='present'||a.type==='sunday_work'||a.type==='holiday_work';}).length;
-      var absent=ua.filter(function(a){return a.type==='absent';}).length;
-      var half=ua.filter(function(a){return a.type==='half_day';}).length;
-      var leave=ua.filter(function(a){return a.type==='leave';}).length;
       var c=calcSal(u.id,m,y);
+      var present=c.b.present+c.b.restWork;
+      var absent=c.b.notSub+c.b.absentRec;
+      var half=c.b.half;
+      var leave=c.b.paidLeave+c.b.lopLeave;
       return '<tr><td><div style="font-weight:500;font-size:13px">'+u.name+'</div><div style="font-size:11px;color:#64748b">'+(u.department||'')+'</div></td>'
         +'<td>'+badge('present',String(present))+'</td><td>'+badge('absent',String(absent))+'</td>'
         +'<td><span class="badge bg-yellow">'+half+'</span></td><td><span class="badge bg-blue">'+leave+'</span></td>'
@@ -2416,14 +2455,26 @@ function submitAtt(){
 }
 
 // ============ ATTENDANCE HISTORY ============
-function pgAttHistory(){
+var attHistF={m:'',y:''};
+function attHistSet(k,v){attHistF[k]=v;var el=document.getElementById('attHistTbl');if(el)el.innerHTML=buildAttHist();}
+function attHistClear(){attHistF={m:'',y:''};go('/att/history');}
+function buildAttHist(){
   var att=getA().filter(function(a){return a.userId===CU.id;}).sort(function(a,b){return b.date.localeCompare(a.date);});
-  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Attendance History</h1><p style="color:#64748b;font-size:13px">All your attendance records.</p></div>'
-    +'<div class="card"><div style="overflow-x:auto"><table>'
+  if(attHistF.y)att=att.filter(function(a){return String(a.date).slice(0,4)===String(attHistF.y);});
+  if(attHistF.m)att=att.filter(function(a){return Number(String(a.date).slice(5,7))===Number(attHistF.m);});
+  return '<div style="overflow-x:auto"><table>'
     +'<thead><tr><th>Date</th><th>Day</th><th>Type</th><th>Time In</th><th>Time Out</th><th>Status</th><th>Details</th></tr></thead><tbody>'
-    +(att.length===0?'<tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:32px">No records yet</td></tr>':
+    +(att.length===0?'<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:32px">No records found</td></tr>':
     att.map(function(a){var d=new Date(a.date+'T00:00:00');return '<tr><td>'+fd(a.date)+'</td><td style="color:#64748b;font-size:12px">'+['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getDay()]+'</td><td>'+badge(a.type)+'</td><td style="font-size:12px;color:#64748b">'+(a.timeIn||'&mdash;')+'</td><td style="font-size:12px;color:#64748b">'+(a.timeOut||'&mdash;')+'</td><td>'+badge(a.status)+'</td><td style="font-size:12px;color:#64748b">'+(a.notes||'&mdash;')+'</td></tr>';}).join(''))
-    +'</tbody></table></div></div></div>';
+    +'</tbody></table></div>';
+}
+function pgAttHistory(){
+  var years=filterYears(getA().filter(function(a){return a.userId===CU.id;}).map(function(a){return a.date;}));
+  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Attendance History</h1><p style="color:#64748b;font-size:13px">All your attendance records.</p></div>'
+    +'<div class="card"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">'
+    +monthYearSelects(attHistF,'attHistSet',years)
+    +'<button class="btn btn-o btn-sm" onclick="attHistClear()">Clear</button></div>'
+    +'<div id="attHistTbl">'+buildAttHist()+'</div></div></div>';
 }
 
 // ============ APPLY LEAVE ============
@@ -2475,14 +2526,26 @@ function submitLeave(){
 }
 
 // ============ LEAVE HISTORY ============
-function pgLeaveHistory(){
+var leaveHistF={m:'',y:''};
+function leaveHistSet(k,v){leaveHistF[k]=v;var el=document.getElementById('leaveHistTbl');if(el)el.innerHTML=buildLeaveHist();}
+function leaveHistClear(){leaveHistF={m:'',y:''};go('/leave/history');}
+function buildLeaveHist(){
   var leaves=getL().filter(function(l){return l.userId===CU.id;}).sort(function(a,b){return b.startDate.localeCompare(a.startDate);});
-  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Leave History</h1><p style="color:#64748b;font-size:13px">All your leave requests.</p></div>'
-    +'<div class="card"><div style="overflow-x:auto"><table>'
+  if(leaveHistF.m||leaveHistF.y)leaves=leaves.filter(function(l){return leaveTouchesPeriod(l,leaveHistF.m,leaveHistF.y);});
+  return '<div style="overflow-x:auto"><table>'
     +'<thead><tr><th>Type</th><th>From</th><th>To</th><th>Days</th><th>Reason</th><th>Status</th></tr></thead><tbody>'
-    +(leaves.length===0?'<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:32px">No leave requests yet</td></tr>':
+    +(leaves.length===0?'<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:32px">No leave requests found</td></tr>':
     leaves.map(function(l){var days=l.days||(Math.round((new Date(l.endDate)-new Date(l.startDate))/86400000)+1);return '<tr><td>'+badge(l.type)+'</td><td>'+fd(l.startDate)+'</td><td>'+fd(l.endDate)+'</td><td style="text-align:center">'+days+'</td><td style="font-size:12px;color:#64748b;max-width:150px">'+l.reason+'</td><td>'+badge(l.status)+'</td></tr>';}).join(''))
-    +'</tbody></table></div></div></div>';
+    +'</tbody></table></div>';
+}
+function pgLeaveHistory(){
+  var yrDates=[];getL().filter(function(l){return l.userId===CU.id;}).forEach(function(l){yrDates.push(l.startDate);yrDates.push(l.endDate);});
+  var years=filterYears(yrDates);
+  return '<div><div style="margin-bottom:18px"><h1 style="font-size:22px;font-weight:700">Leave History</h1><p style="color:#64748b;font-size:13px">All your leave requests.</p></div>'
+    +'<div class="card"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">'
+    +monthYearSelects(leaveHistF,'leaveHistSet',years)
+    +'<button class="btn btn-o btn-sm" onclick="leaveHistClear()">Clear</button></div>'
+    +'<div id="leaveHistTbl">'+buildLeaveHist()+'</div></div></div>';
 }
 
 // ============ WORK COMPLETION ============
@@ -3038,10 +3101,28 @@ function pgProfile(){
     +'<div><label class="label">Confirm</label><input class="input" type="password" id="pcf"/></div>'
     +'</div><div style="margin-top:10px;text-align:right"><button class="btn btn-o" onclick="changePwd()">Update</button></div></div>'
     +'</div>'
-    +'<div id="ts" style="display:none"><div class="card">'
-    +'<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px"><h3 style="font-weight:600;font-size:13px">Salary Slip &mdash; '+mn(m)+' '+y+'</h3><button class="btn btn-o btn-sm" onclick="printPayslip('+u.id+','+m+','+y+')">&#128424; Print</button></div>'
-    +buildPayslipHTML(u.id,m,y)
-    +'</div></div></div>';
+    +'<div id="ts" style="display:none"><div class="card" id="profSlipCard">'+profSlipInner(u.id)+'</div></div></div>';
+}
+var profSlipSel=null;
+function profSlipInner(uid){
+  var cur=payCycleFor(td());
+  var sel=profSlipSel||cur;
+  var opts='';var cm=cur.month,cy=cur.year;
+  for(var i=0;i<13;i++){
+    opts+='<option value="'+cm+'-'+cy+'"'+(cm===sel.month&&cy===sel.year?' selected':'')+'>'+mn(cm)+' '+cy+' ('+fd(payPeriod(cm,cy).start)+' to '+fd(payPeriod(cm,cy).end)+')</option>';
+    if(cm===1){cm=12;cy--;}else cm--;
+  }
+  var per=payPeriod(sel.month,sel.year);
+  var sr=getS().filter(function(x){return x.userId===uid&&x.month===sel.month&&x.year===sel.year;})[0];
+  return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px"><h3 style="font-weight:600;font-size:13px">Salary Slip</h3>'
+    +'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select class="input" style="width:auto;max-width:100%" onchange="profSlipSet(this.value)">'+opts+'</select>'
+    +'<button class="btn btn-o btn-sm" onclick="printPayslip('+uid+','+sel.month+','+sel.year+')">&#128424; Print</button></div></div>'
+    +'<div style="font-size:12px;color:#64748b;margin-bottom:12px">Salary is calculated for the calendar month and paid on the 7th of the next month: <b>'+fd(per.payDate)+'</b>. Payment status: '+(sr?salBadge(sr.status):'<span style="color:#94a3b8">Not processed yet</span>')+'</div>'
+    +buildPayslipHTML(uid,sel.month,sel.year);
+}
+function profSlipSet(v){
+  var q=v.split('-');profSlipSel={month:Number(q[0]),year:Number(q[1])};
+  var el=document.getElementById('profSlipCard');if(el)el.innerHTML=profSlipInner(CU.id);
 }
 function showTab(t){
   document.getElementById('ti').style.display=t==='i'?'':'none';
@@ -3072,26 +3153,38 @@ function payslipData(uid,month,year){
   var u=getU().filter(function(x){return x.id===uid;})[0]||{};
   var ov=payslipOverrideCache[uid];
   var su=ov?Object.assign({},u,ov):u;
-  var daysInMonth=new Date(year,month,0).getDate();
-  var absent=0;
-  getA().filter(function(a){return a.userId===uid&&a.status==='approved';}).forEach(function(a){
-    var d=new Date(a.date+'T00:00:00');
-    if(d.getFullYear()===year&&d.getMonth()+1===month&&a.type==='absent')absent++;
-  });
-  var lop=Math.min(absent,daysInMonth);
-  var workDays=Math.max(0,daysInMonth-lop);
-  var ratio=daysInMonth>0?workDays/daysInMonth:1;
-  var basic=Number(su.basicSalary||0)*ratio;
-  var hra=Number(su.hra||0)*ratio;
-  var conv=Number(su.conveyanceAllowance||0)*ratio;
-  var travel=Number(su.travelAllowance||0)*ratio;
-  var other=Number(su.otherAllowance||0)*ratio;
+  var pc=payrollCalc(uid,month,year);
+  var daysInMonth=pc.wd;
+  var lop=pc.b.lop;
+  var workDays=pc.paid;
+  var basic=Number(su.basicSalary||0);
+  var hra=Number(su.hra||0);
+  var conv=Number(su.conveyanceAllowance||0);
+  var travel=Number(su.travelAllowance||0);
+  var other=Number(su.otherAllowance||0);
   var gross=basic+hra+conv+travel+other;
-  if(gross===0&&Number(su.monthlySalary||0)>0){basic=Number(su.monthlySalary)*ratio;gross=basic;}
+  if(gross===0&&Number(su.monthlySalary||0)>0){basic=Number(su.monthlySalary);gross=basic;}
+  var lopAmt=daysInMonth>0?Math.round(gross*lop/daysInMonth*100)/100:0;
   var pf=Number(su.pf||0),esi=Number(su.esi||0),pt=Number(su.professionalTax||0),tds=Number(su.tds||0),othded=Number(su.otherDeductions||0);
-  var dedTotal=pf+esi+pt+tds+othded;
+  var dedTotal=pf+esi+pt+tds+othded+lopAmt;
   var net=Math.max(0,gross-dedTotal);
-  return {u:u,daysInMonth:daysInMonth,workDays:workDays,lop:lop,basic:basic,hra:hra,conv:conv,travel:travel,other:other,gross:gross,pf:pf,esi:esi,pt:pt,tds:tds,othded:othded,dedTotal:dedTotal,net:net};
+  return {u:u,pc:pc,daysInMonth:daysInMonth,workDays:workDays,lop:lop,lopAmt:lopAmt,basic:basic,hra:hra,conv:conv,travel:travel,other:other,gross:gross,pf:pf,esi:esi,pt:pt,tds:tds,othded:othded,dedTotal:dedTotal,net:net};
+}
+function attSummaryHTML(d){
+  var b=d.pc.b;
+  var cell=function(l,v){return '<td style="padding:4px 8px;font-size:12px;color:#334155">'+l+'</td><td style="padding:4px 8px;font-size:12px;font-weight:600">'+v+'</td>';};
+  var html='<div style="background:#f1f5f9;font-weight:700;font-size:12px;padding:5px 10px;border-top:1px solid #cbd5e1">Attendance &amp; Leave Summary ('+fd(d.pc.period.start)+' to '+fd(d.pc.period.end)+')</div>'
+    +'<table style="width:100%;border-collapse:collapse;margin:4px 0">'
+    +'<tr>'+cell('Present Days',fmtN(b.present))+cell('Half Days (0.5 LOP each)',fmtN(b.half))+'</tr>'
+    +'<tr>'+cell('Paid Leave (Sick / Comp Off / Casual)',fmtN(b.paidLeave)+(b.paidLeave?' ('+b.sick+' / '+b.comp+' / '+b.casual+')':''))+cell('Sundays &amp; Holidays',fmtN(b.rest))+'</tr>'
+    +'<tr>'+cell('Sun/Holiday Worked (Comp Off earned)',fmtN(b.restWork))+cell('LOP Leave',fmtN(b.lopLeave))+'</tr>'
+    +'<tr>'+cell('Absent / Not Submitted',fmtN(b.notSub+b.absentRec))+cell('<b>Total LOP Days</b>','<b>'+fmtN(b.lop)+'</b>')+'</tr>'
+    +'</table>';
+  var notes=[];
+  if(!d.pc.complete)notes.push('Month in progress &mdash; counted up to yesterday; later days are not yet evaluated.');
+  if(b.pendingAtt||b.pendingLeave)notes.push((b.pendingAtt+b.pendingLeave)+' day(s) are still pending approval and may change this slip.');
+  if(notes.length)html+='<div style="padding:2px 10px 8px;font-size:11px;color:#b45309">'+notes.join(' ')+'</div>';
+  return html;
 }
 function buildPayslipHTML(uid,month,year){
   var d=payslipData(uid,month,year);
@@ -3115,10 +3208,12 @@ function buildPayslipHTML(uid,month,year){
     +row('Employee ID',u.employeeId||'&mdash;','Location',u.location||'&mdash;')
     +row('Date of Joining',u.dateOfJoining?fd(u.dateOfJoining):'&mdash;','Bank Name',u.bankName||'&mdash;')
     +row('Pan Card',u.panCard||'&mdash;','Bank Details',u.bankAccount||'&mdash;')
-    +row('Standard Days',String(d.daysInMonth),'Bank IFSC',u.bankIfsc||'&mdash;')
-    +row('Work Days',String(d.workDays),'Payment Mode',u.paymentMode||'Bank Transfer')
-    +row('LOP',String(d.lop),'Pay Period',mn(month)+'-'+String(year).slice(2))
+    +row('Working Days (excl. Sundays)',String(d.daysInMonth),'Bank IFSC',u.bankIfsc||'&mdash;')
+    +row('Paid Days',fmtN(d.workDays),'Payment Mode',u.paymentMode||'Bank Transfer')
+    +row('LOP Days',fmtN(d.lop),'Salary Month',mn(month)+' '+year)
+    +row('Pay Date',fd(d.pc.period.payDate),'Month Status',d.pc.complete?'Completed':'In progress')
     +'</table>'
+    +attSummaryHTML(d)
     +'<table style="width:100%;border-collapse:collapse;border-top:1px solid #cbd5e1"><tr>'
     +'<td style="width:50%;vertical-align:top;border-right:1px solid #cbd5e1">'
     +'<table style="width:100%;border-collapse:collapse"><tr><th style="background:#f1f5f9;text-align:left;padding:5px 8px;font-size:11px">Earnings</th><th style="background:#f1f5f9;text-align:right;padding:5px 8px;font-size:11px">Amount ('+String.fromCharCode(8377)+')</th></tr>'
@@ -3127,7 +3222,7 @@ function buildPayslipHTML(uid,month,year){
     +'</table></td>'
     +'<td style="width:50%;vertical-align:top">'
     +'<table style="width:100%;border-collapse:collapse"><tr><th style="background:#f1f5f9;text-align:left;padding:5px 8px;font-size:11px">Deductions</th><th style="background:#f1f5f9;text-align:right;padding:5px 8px;font-size:11px">Amount ('+String.fromCharCode(8377)+')</th></tr>'
-    +earnRow('Provident Fund (PF)',d.pf)+earnRow('ESI Contribution',d.esi)+earnRow('Professional Tax',d.pt)+earnRow('Income Tax (TDS)',d.tds)+earnRow('Other Deductions',d.othded)
+    +earnRow('Loss of Pay ('+fmtN(d.lop)+' day'+(d.lop===1?'':'s')+')',d.lopAmt)+earnRow('Provident Fund (PF)',d.pf)+earnRow('ESI Contribution',d.esi)+earnRow('Professional Tax',d.pt)+earnRow('Income Tax (TDS)',d.tds)+earnRow('Other Deductions',d.othded)
     +'<tr style="border-top:1px solid #cbd5e1"><td style="padding:6px 8px;font-size:12px;font-weight:700">Gross Deductions</td><td style="padding:6px 8px;font-size:12px;font-weight:700;text-align:right">'+ru(d.dedTotal)+'</td></tr>'
     +'</table></td></tr></table>'
     +'<div style="display:flex;justify-content:space-between;align-items:center;background:#1E3B64;color:#fff;padding:10px 16px;margin-top:2px">'
